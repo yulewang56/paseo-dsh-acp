@@ -89,6 +89,72 @@ test("ended or interrupted tools are not left running in restored history, and o
   }
 });
 
+test("compaction rewrites of a tool result update the same row instead of failing replay", () => {
+  const rows = [
+    { type: "tool/call", seq: 0, data: {
+      callId: "call-r", name: "bash", arguments: '{"command":"seq"}',
+    } },
+    { type: "tool/result", seq: 1, data: { message: {
+      id: "result-full", toolCallId: "call-r", isError: false,
+      content: [{ type: "text", text: "full output" }],
+    } } },
+    // The owning turn ends before DSH rewrites the oversized output at the tail.
+    { type: "turn/end", seq: 2, data: { reason: { kind: "completed" } } },
+    { type: "compaction/prune", seq: 3, data: {
+      shadowedRange: { start: 1, end: 1 }, shadowedSeqs: [1], shadowedTokenCount: 12,
+    } },
+    { type: "tool/result", seq: 4, data: { message: {
+      id: "result-pruned", toolCallId: "call-r", isError: false,
+      content: [{ type: "text", text: "[... tool result middle pruned ...]" }],
+    } } },
+  ];
+  const projected = projectHistory(jsonl([header, ...rows]), sessionId);
+  const calls: Array<Record<string, unknown>> = [];
+  for (const message of projected) {
+    if (!("params" in message)) continue;
+    const params = message.params as Record<string, unknown>;
+    if (params.type === "tool_call") calls.push(params);
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(new Set(calls.map((call) => call.id)).size, 1);
+  assert.deepEqual(calls.at(-1), {
+    type: "tool_call", id: "call-r", callId: "call-r", name: "bash",
+    status: "completed", error: null,
+    detail: { type: "unknown", input: { command: "seq" }, output: "[... tool result middle pruned ...]" },
+  });
+});
+
+test("a tool result whose call never existed still fails replay", () => {
+  const rows = [{ type: "tool/result", seq: 0, data: { message: {
+    id: "orphan", toolCallId: "missing", content: [{ type: "text", text: "orphan output" }],
+  } } }];
+  assert.throws(
+    () => projectHistory(jsonl([header, ...rows]), sessionId),
+    /tool result has no call/,
+  );
+});
+
+test("a repeated todo_write result stays a single plan update", () => {
+  const todos = [{ content: "Inspect", status: "completed" }];
+  const rows = [
+    { type: "tool/call", seq: 0, data: {
+      callId: "todo-1", name: "todo_write", arguments: JSON.stringify({ todos }),
+    } },
+    { type: "tool/result", seq: 1, data: { message: {
+      id: "todo-result-1", toolCallId: "todo-1", content: [{ type: "text", text: "ok" }],
+    } } },
+    { type: "turn/end", seq: 2, data: { reason: { kind: "completed" } } },
+    { type: "tool/result", seq: 3, data: { message: {
+      id: "todo-result-2", toolCallId: "todo-1", content: [{ type: "text", text: "ok again" }],
+    } } },
+  ];
+  const projected = projectHistory(jsonl([header, ...rows]), sessionId);
+  assert.equal(projected.length, 1);
+  assert.ok("params" in projected[0]);
+  const update = (projected[0].params as { update?: { sessionUpdate?: string } }).update;
+  assert.equal(update?.sessionUpdate, "plan");
+});
+
 test("non-text attachments have visible placeholders without reading or claiming to replay media", () => {
   const rows = [
     { type: "user/message", seq: 0, data: {

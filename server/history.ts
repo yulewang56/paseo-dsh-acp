@@ -89,6 +89,11 @@ export function projectHistory(text: string, sessionId: string): AcpStreamMessag
   if (header.id !== sessionId) throw new Error("DSH history session ID does not match");
   const messages: AcpStreamMessage[] = [];
   const tools = new Map<string, Extract<ProviderTimelineItem, { type: "tool_call" }>>();
+  // DSH rewrites oversized tool output in place: it appends another tool/result
+  // for the same call and shadows the earlier one with compaction/prune. Keep
+  // every resolved call so a rewrite updates its row instead of failing replay,
+  // including rewrites that land after the owning turn already ended.
+  const resolved = new Map<string, Extract<ProviderTimelineItem, { type: "tool_call" }>>();
   const todoCalls = new Set<string>();
   const append = (item: ProviderTimelineItem) => {
     messages.push({
@@ -119,9 +124,11 @@ export function projectHistory(text: string, sessionId: string): AcpStreamMessag
   };
   const finishTools = (cancelled: boolean) => {
     for (const call of tools.values()) {
-      append(cancelled
-        ? { ...call, status: "canceled", error: null }
-        : { ...call, status: "failed", error: "Tool outcome unavailable in the persisted DSH turn" });
+      const item = cancelled
+        ? { ...call, status: "canceled" as const, error: null }
+        : { ...call, status: "failed" as const, error: "Tool outcome unavailable in the persisted DSH turn" };
+      append(item);
+      resolved.set(call.callId, item);
     }
     tools.clear();
   };
@@ -164,17 +171,25 @@ export function projectHistory(text: string, sessionId: string): AcpStreamMessag
       const result = messageSchema.extend({
         toolCallId: z.string(), isError: z.boolean().optional(),
       }).parse(event.data.message);
-      if (todoCalls.delete(result.toolCallId)) continue;
+      // todo_write has no tool row; a repeated result must stay a no-op rather
+      // than falling through as an orphan.
+      if (todoCalls.has(result.toolCallId)) continue;
       const text = result.content.map(blockText).filter((value) => value !== undefined).join("\n");
-      const call = tools.get(result.toolCallId);
-      if (!call || call.detail.type !== "unknown") throw new Error("DSH history tool result has no call");
-      append({
-        ...call,
-        detail: { ...call.detail, output: text },
+      const base = tools.get(result.toolCallId) ?? resolved.get(result.toolCallId);
+      if (!base) throw new Error("DSH history tool result has no call");
+      const item: Extract<ProviderTimelineItem, { type: "tool_call" }> = {
+        ...base,
+        // Replay only ever builds `unknown` details; the fallback keeps the
+        // type honest if a future DSH shape ever reaches this path.
+        detail: base.detail.type === "unknown"
+          ? { ...base.detail, output: text }
+          : { type: "unknown", input: null, output: text },
         ...(result.isError
           ? { status: "failed", error: text }
           : { status: "completed", error: null }),
-      });
+      };
+      append(item);
+      resolved.set(result.toolCallId, item);
       tools.delete(result.toolCallId);
     } else if (event.type === "turn/end") {
       const reason = z.object({
@@ -190,7 +205,8 @@ export function projectHistory(text: string, sessionId: string): AcpStreamMessag
         });
       }
       finishTools(["aborted", "interrupted"].includes(reason.kind));
-      todoCalls.clear();
+      // todoCalls stays populated for the whole replay so later rewrites of a
+      // plan result are still recognized as the same no-op.
     }
   }
   finishTools(false);
