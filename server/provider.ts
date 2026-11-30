@@ -234,6 +234,17 @@ export function createDshProvider(readSettings: ReadSettings = readDefaultSettin
             return "handled";
           },
           notification(notification, context) {
+            if (notification.method === "dsh/tool_input_retry") {
+              const params = z.object({
+                turn: z.number().int().nonnegative(), step: z.number().int().nonnegative(),
+                retry: z.number().int().min(1).max(2), message: z.string(),
+              }).parse(notification.params);
+              return { type: "timeline", item: {
+                type: "notification", level: "warning",
+                id: `dsh-tool-input-retry:${context.sessionId}:${params.turn}:${params.step}:${params.retry}`,
+                message: params.message,
+              } };
+            }
             if (notification.method === "dsh/skills_warning" || notification.method === "dsh/agents_warning") {
               const params = z.object({ message: z.string(), dismissed: z.boolean().optional() }).parse(notification.params);
               const agents = notification.method === "dsh/agents_warning";

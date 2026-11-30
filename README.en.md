@@ -6,6 +6,12 @@ Connects the official `dsh --profile acp` to Paseo as provider `deepseek`.
 Adds session resume and history replay, task lists, Auto Accept, Skills menus,
 and named agents. DSH handles model requests, tools, and sandboxing; DSH Desktop is not required.
 
+If the Messages endpoint returns invalid tool-input JSON, the plugin retries the
+failed model request up to twice per step and displays a warning. It never repairs
+or executes malformed arguments. Other errors retain native DSH recovery policy;
+repeated invalid JSON still fails the turn. This does not fix malformed output at
+the model or gateway, and does not resume an already failed turn automatically.
+
 ## Install
 
 On the **Paseo daemon host**, prepare:

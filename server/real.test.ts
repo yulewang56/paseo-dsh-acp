@@ -3,9 +3,108 @@ import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { createDshProvider } from "./provider.ts";
+
+test("official DSH Messages rejects malformed tool JSON and retries safely with a bounded budget", {
+  skip: !process.env.DSH_TEST_COMMAND,
+  timeout: 60000,
+}, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-tool-json-real-"));
+  let requests = 0;
+  let alwaysInvalid = false;
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk.toString();
+    const input: { messages: Array<{ content: unknown }> } = JSON.parse(body);
+    requests++;
+    const finished = input.messages.some((message) => Array.isArray(message.content) &&
+      message.content.some((block: { type?: string }) => block.type === "tool_result"));
+    const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const invalid = alwaysInvalid || requests === 1;
+    const args = invalid
+      ? '{"command":"DO_NOT_EXECUTE", "workspace-write</DSML parameter>\n<DSML parameter name=": "broken"}'
+      : JSON.stringify({ command: "printf TOOL_RECOVERY_OK", description: "Local recovery fixture" });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(
+      event("message_start", { message: { usage: { input_tokens: 1, output_tokens: 0 } } }) +
+      event("content_block_start", { index: 0, content_block: finished
+        ? { type: "text", text: "RECOVERY_DONE" }
+        : { type: "tool_use", id: `fixture-${requests}`, name: "bash", input: {} } }) +
+      (finished ? "" : event("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: args } })) +
+      event("content_block_stop", { index: 0 }) +
+      event("message_delta", { delta: { stop_reason: finished ? "end_turn" : "tool_use" }, usage: { output_tokens: 1 } }) +
+      event("message_stop", {}));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  let connection: Awaited<ReturnType<ReturnType<typeof createDshProvider>["connect"]>> | undefined;
+  try {
+    const patch = join(directory, "profile.json");
+    await writeFile(patch, JSON.stringify([
+      { id: "llm-deepseek", config: {
+        baseURL: `http://127.0.0.1:${address.port}/anthropic`, apiKeyEnv: "DSH_JSON_TEST_KEY",
+        models: [{ id: "json-fixture", contextWindow: 32768 }],
+      } },
+      { id: "agent-default-model", config: { provider: "deepseek-official", model: "json-fixture" } },
+      { id: "acp", config: { provider: "deepseek-official", model: "json-fixture" } },
+      { id: "session-log-deepseek", disabled: true },
+      { id: "session-persistence-jsonl", config: { root: join(directory, "sessions") } },
+    ]));
+    connection = await createDshProvider().connect({
+      versions: [1], capabilities: ["prompt.message", "session.persistence", "permission"],
+      launch: { command: process.env.DSH_TEST_COMMAND!, args: ["--profile", "acp", "--patch", patch], env: {
+        ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+        DSH_HOME: join(directory, "home"), DSH_AGENTS_HOME: join(directory, "agents"), DSH_JSON_TEST_KEY: "local-fixture",
+      } },
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    const sendUntil = async (input: ProviderInput, done: (event: ProviderEvent) => boolean) => {
+      const start = events.length;
+      await connection!.send(input);
+      for (let attempt = 0; attempt < 1500; attempt++) {
+        const received = events.slice(start);
+        const error = received.find((event) => event.type === "request.failed" || event.type === "session.runtime_failed");
+        if (error) assert.fail(JSON.stringify(error));
+        const result = received.find(done);
+        if (result) return result;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.fail(`Timed out: ${JSON.stringify(events.slice(start))}`);
+    };
+    for (const id of ["recovers", "exhausted"]) {
+      alwaysInvalid = id === "exhausted";
+      requests = 0;
+      const start = events.length;
+      await sendUntil({ type: "session.open", requestId: `open:${id}`, sessionId: id, history: "skip", config: {
+        cwd: directory, env: {}, mcpServers: {}, settings: {}, persist: true, providerOptions: { auto_accept: true },
+      } }, (event) => event.type === "session.ready");
+      const terminal = await sendUntil({ type: "session.prompt", sessionId: id, prompt: {
+        clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Local fixture" }] },
+      } }, (event) => event.type === "session.turn" && event.state !== "started");
+      assert.ok(terminal.type === "session.turn");
+      assert.equal(terminal.state, alwaysInvalid ? "failed" : "completed");
+      assert.equal(requests, 3);
+      const items = events.slice(start).filter((event) => event.type === "timeline.item").map((event) => event.item);
+      const warnings = items.filter((item) => item.type === "notification" && item.id.startsWith("dsh-tool-input-retry:"));
+      assert.equal(new Set(warnings.map((item) => item.id)).size, alwaysInvalid ? 2 : 1);
+      const completed = items.filter((item) => item.type === "tool_call" && item.status === "completed");
+      assert.equal(new Set(completed.map((item) => item.id)).size, alwaysInvalid ? 0 : 1);
+      assert.ok(!completed.some((item) => JSON.stringify(item).includes("DO_NOT_EXECUTE")));
+      if (!alwaysInvalid) assert.ok(items.some((item) => item.type === "assistant_message" && item.text === "RECOVERY_DONE"));
+      await sendUntil({ type: "session.close", requestId: `close:${id}`, sessionId: id }, (event) => event.type === "request.completed");
+    }
+  } finally {
+    await connection?.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("official DSH: pagination, model choices, options, skills, cancel and same-session replay", {
   skip: !process.env.DSH_TEST_COMMAND || !process.env.DSH_TEST_MODEL,

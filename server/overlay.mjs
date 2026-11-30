@@ -163,6 +163,35 @@ function sameModelSelection(left, right) {
     left.reasoningEffort === right.reasoningEffort;
 }
 
+export function withToolInputRecovery(ctx, notify, lifetime) {
+  const attempts = new WeakMap();
+  ctx.on("agent/request-error", async (payload, next) => {
+    if (payload.failure.code !== "MALFORMED_RESPONSE" ||
+        payload.failure.message !== "DeepSeek Messages stream: tool input is invalid JSON") {
+      return next();
+    }
+    const signal = AbortSignal.any([payload.signal, lifetime]);
+    signal.throwIfAborted();
+    const downstream = await next();
+    signal.throwIfAborted();
+    if (downstream !== undefined) return downstream;
+    const { agent, turn, step } = payload;
+    const previous = attempts.get(agent.session);
+    const retry = previous?.turn === turn && previous.step === step ? previous.retry + 1 : 1;
+    if (retry > 2) return;
+    attempts.set(agent.session, { turn, step, retry });
+    const message = `DSH received invalid tool JSON; retrying model request (${retry}/2). No tools from the failed response were executed.`;
+    ctx.logger.warn(message);
+    await notify({
+      jsonrpc: "2.0", method: "dsh/tool_input_retry",
+      params: { sessionId: agent.session.id, turn, step, retry, message },
+    });
+    signal.throwIfAborted();
+    // DSH settles failed streams as attempts, not messages, before this hook.
+    return { kind: "retry" };
+  });
+}
+
 /**
  * Production wrapper. Exported so a fixture can drive the ACP stream without
  * launching DSH or calling a model.
@@ -186,6 +215,8 @@ export function withExtensions(ctx, config, acp, transport, deps) {
     output = operation.catch(() => {});
     return operation;
   };
+
+  withToolInputRecovery(ctx, send, lifetime.signal);
 
   const refreshSkills = async (sessionId) => {
     if (closed) return;

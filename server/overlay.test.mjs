@@ -10,7 +10,53 @@ import {
   findAgentDefinition,
   resolveAgentModel,
 } from "./agents.mjs";
-import { withExtensions } from "./overlay.mjs";
+import { withExtensions, withToolInputRecovery } from "./overlay.mjs";
+
+test("invalid tool JSON retries only the failed model request, at most twice per step and session", async () => {
+  let recover;
+  const notices = [];
+  const warnings = [];
+  withToolInputRecovery({
+    on: (_event, listener) => { recover = listener; },
+    logger: { warn: (message) => warnings.push(message) },
+  }, async (notice) => notices.push(notice), new AbortController().signal);
+  const session = { id: "one" };
+  const payload = {
+    agent: { session }, turn: 1, step: 1, signal: new AbortController().signal,
+    failure: { code: "MALFORMED_RESPONSE", message: "DeepSeek Messages stream: tool input is invalid JSON" },
+  };
+  const next = async () => undefined;
+  assert.deepEqual(await recover(payload, next), { kind: "retry" });
+  assert.deepEqual(await recover(payload, next), { kind: "retry" });
+  assert.equal(await recover(payload, next), undefined);
+  assert.equal(notices.length, 2);
+  assert.equal(warnings.length, 2);
+  assert.deepEqual(notices.map((notice) => notice.params.retry), [1, 2]);
+  assert.deepEqual(await recover({ ...payload, step: 2 }, next), { kind: "retry" });
+  assert.deepEqual(await recover({ ...payload, agent: { session: { id: "two" } } }, next), { kind: "retry" });
+});
+
+test("tool JSON recovery preserves other errors, native recovery, cancellation and notification failures", async () => {
+  let recover;
+  let notices = 0;
+  const lifetime = new AbortController();
+  withToolInputRecovery({
+    on: (_event, listener) => { recover = listener; }, logger: { warn() {} },
+  }, async () => { notices++; throw new Error("notification failed"); }, lifetime.signal);
+  const payload = {
+    agent: { session: { id: "one" } }, turn: 1, step: 1, signal: new AbortController().signal,
+    failure: { code: "MALFORMED_RESPONSE", message: "DeepSeek Messages stream: tool input is invalid JSON" },
+  };
+  const decision = { kind: "retry" };
+  assert.equal(await recover({ ...payload, failure: { ...payload.failure, message: "other malformed response" } }, async () => decision), decision);
+  assert.equal(await recover({ ...payload, failure: { ...payload.failure, code: "TIMEOUT" } }, async () => decision), decision);
+  assert.equal(await recover(payload, async () => decision), decision);
+  assert.equal(notices, 0);
+  await assert.rejects(recover(payload, async () => undefined), /notification failed/);
+  lifetime.abort(new Error("disposed"));
+  await assert.rejects(recover(payload, async () => undefined), /disposed/);
+  assert.equal(notices, 1);
+});
 
 const FLASH = JSON.stringify(["deepseek-official", "deepseek/deepseek-v4-flash"]);
 const PRO = JSON.stringify(["deepseek-official", "deepseek/deepseek-v4-pro"]);
