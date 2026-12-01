@@ -257,6 +257,33 @@ test("DSH tool result content stays visible in the live timeline", async () => {
   } finally { await h.connection.close(); }
 });
 
+test("live DSH built-in tool calls emit structured Paseo tool details despite ACP kind=other", async () => {
+  const h = await harness();
+  try {
+    await h.open();
+    const completed = h.wait((event) => event.type === "session.turn" &&
+      event.turnId === "acp:structured-tools" && event.state === "completed");
+    await h.prompt("structured-tools", "structured-tools");
+    await completed;
+    const completedTools = h.events.filter((event) => event.type === "timeline.item" &&
+      event.item.type === "tool_call" && event.item.status === "completed")
+      .map((event) => event.type === "timeline.item" && event.item.type === "tool_call" ? event.item : null)
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+    assert.deepEqual(
+      completedTools.find((item) => item.callId === "shell-1")?.detail,
+      { type: "shell", command: "echo hi", cwd: "/project", output: "hi" },
+    );
+    assert.deepEqual(
+      completedTools.find((item) => item.callId === "read-1")?.detail,
+      { type: "read", filePath: "/project/a.txt", content: "hello", offset: 1, limit: 10 },
+    );
+    assert.deepEqual(
+      completedTools.find((item) => item.callId === "edit-1")?.detail,
+      { type: "edit", filePath: "/project/a.txt", oldString: "hello", newString: "world" },
+    );
+  } finally { await h.connection.close(); }
+});
+
 test("DSH todo_write reaches the composer task list without a duplicate tool row", async () => {
   const h = await harness();
   try {

@@ -12,6 +12,7 @@ import { historyItemMethod } from "./history.ts";
 import { validateDshInput } from "./semantics.ts";
 import { autoAcceptControl } from "./provider-options.ts";
 import { createSkillsOverlay } from "./skills-bridge.ts";
+import { dshToolCallDetail } from "./tool-detail.ts";
 import { autoAcceptPersistence } from "../shared/auto-accept.ts";
 import { AutoAcceptStore } from "./auto-accept-store.ts";
 import { effectiveSettings, readDefaultSettings, type ReadSettings } from "./settings.ts";
@@ -302,12 +303,17 @@ export function createDshProvider(readSettings: ReadSettings = readDefaultSettin
         return operation;
       };
       const unsubscribe = connection.onEvent((event) => {
-        if (event.type === "timeline.item" && event.item.type === "tool_call" &&
-            event.item.status === "failed" && event.item.error === null) {
-          // The ACP shim permits null here, but the client timeline requires an error.
-          event = { ...event, item: {
-            ...event.item, error: "DSH reported a failed tool call without error details",
-          } };
+        if (event.type === "timeline.item" && event.item.type === "tool_call") {
+          let item = event.item;
+          if (item.detail.type === "unknown") {
+            const mapped = dshToolCallDetail(item.name, item.detail.input, item.detail.output);
+            if (mapped) item = { ...item, detail: mapped };
+          }
+          if (item.status === "failed" && item.error === null) {
+            // The ACP shim permits null here, but the client timeline requires an error.
+            item = { ...item, error: "DSH reported a failed tool call without error details" };
+          }
+          if (item !== event.item) event = { ...event, item };
         } else if (event.type === "session.opened") {
           const native = (event.persistence?.data as { sessionId?: unknown } | undefined)?.sessionId;
           if (typeof native === "string") {

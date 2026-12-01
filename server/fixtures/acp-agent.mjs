@@ -126,6 +126,23 @@ lines.on("line", (line) => {
         update({ sessionUpdate: "tool_call_update", toolCallId: "tool-image-result", status: "completed",
           content: [{ type: "content", content: { type: "image", attachmentId: "opaque" } }] });
       }
+      if (text === "structured-tools") {
+        update({ sessionUpdate: "tool_call", toolCallId: "shell-1",
+          title: "pwsh", kind: "other", status: "in_progress",
+          rawInput: { command: "echo hi", workdir: "/project" } });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "shell-1", status: "completed",
+          content: [{ type: "content", content: { type: "text", text: "hi" } }] });
+        update({ sessionUpdate: "tool_call", toolCallId: "read-1",
+          title: "read", kind: "other", status: "in_progress",
+          rawInput: { file_path: "/project/a.txt", offset: 1, limit: 10 } });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "read-1", status: "completed",
+          content: [{ type: "content", content: { type: "text", text: "hello" } }] });
+        update({ sessionUpdate: "tool_call", toolCallId: "edit-1",
+          title: "edit", kind: "other", status: "in_progress",
+          rawInput: { file_path: "/project/a.txt", old_string: "hello", new_string: "world" } });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "edit-1", status: "completed",
+          content: [{ type: "content", content: { type: "text", text: "edited" } }] });
+      }
       if (text === "todo") {
         update({ sessionUpdate: "tool_call", toolCallId: "todo-call",
           title: "todo_write", kind: "other", status: "in_progress", rawInput: { todos: [

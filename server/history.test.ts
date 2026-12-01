@@ -47,9 +47,9 @@ test("replay includes user, reply, reasoning, tool results and errors but not in
     { type: "reasoning", id: '["agent_thought_chunk","assistant-1"]', text: "thought" },
     { type: "assistant_message", id: '["agent_message_chunk","assistant-1"]', messageId: "assistant-1", text: "answer" },
     { type: "tool_call", id: "call-1", callId: "call-1", name: "read",
-      status: "running", error: null, detail: { type: "unknown", input: { path: "/file" }, output: null } },
+      status: "running", error: null, detail: { type: "read", filePath: "/file" } },
     { type: "tool_call", id: "call-1", callId: "call-1", name: "read",
-      status: "completed", error: null, detail: { type: "unknown", input: { path: "/file" }, output: "contents" } },
+      status: "completed", error: null, detail: { type: "read", filePath: "/file", content: "contents" } },
     { type: "error", id: `dsh-error:${sessionId}:5`, message: "API unavailable" },
   ]);
   const replay = JSON.stringify(messages);
@@ -58,7 +58,7 @@ test("replay includes user, reply, reasoning, tool results and errors but not in
   for (const value of ["hello", "thought", "answer", "contents", "API unavailable"]) {
     assert.ok(replay.includes(value));
   }
-  assert.ok(replay.includes('"input":{"path":"/file"}'));
+  assert.ok(replay.includes('"filePath":"/file"'));
   assert.ok(replay.includes('"status":"completed"'));
   assert.deepEqual(projectHistory(jsonl([header, ...events]), sessionId), messages);
 });
@@ -120,7 +120,7 @@ test("compaction rewrites of a tool result update the same row instead of failin
   assert.deepEqual(calls.at(-1), {
     type: "tool_call", id: "call-r", callId: "call-r", name: "bash",
     status: "completed", error: null,
-    detail: { type: "unknown", input: { command: "seq" }, output: "[... tool result middle pruned ...]" },
+    detail: { type: "shell", command: "seq", output: "[... tool result middle pruned ...]" },
   });
 });
 

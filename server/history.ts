@@ -6,6 +6,7 @@ import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 import { isTodoWriteTool, parseTodoWriteInput, todoPlanUpdate } from "./todo.ts";
+import { dshToolCallDetail } from "./tool-detail.ts";
 
 const sessionIdentity = z.object({
   sessionId: z.uuid(),
@@ -89,6 +90,7 @@ export function projectHistory(text: string, sessionId: string): AcpStreamMessag
   if (header.id !== sessionId) throw new Error("DSH history session ID does not match");
   const messages: AcpStreamMessage[] = [];
   const tools = new Map<string, Extract<ProviderTimelineItem, { type: "tool_call" }>>();
+  const toolInputs = new Map<string, z.infer<ReturnType<typeof z.json>>>();
   // DSH rewrites oversized tool output in place: it appends another tool/result
   // for the same call and shadows the earlier one with compaction/prune. Keep
   // every resolved call so a rewrite updates its row instead of failing replay,
@@ -160,10 +162,11 @@ export function projectHistory(text: string, sessionId: string): AcpStreamMessag
         messages.push(todoPlanUpdate(sessionId, todos));
         continue;
       }
+      toolInputs.set(call.callId, rawInput);
       const item: Extract<ProviderTimelineItem, { type: "tool_call" }> = {
         type: "tool_call", id: call.callId, callId: call.callId,
         name: call.name, status: "running", error: null,
-        detail: { type: "unknown", input: rawInput, output: null },
+        detail: dshToolCallDetail(call.name, rawInput, null) ?? { type: "unknown", input: rawInput, output: null },
       };
       tools.set(call.callId, item);
       append(item);
@@ -177,13 +180,10 @@ export function projectHistory(text: string, sessionId: string): AcpStreamMessag
       const text = result.content.map(blockText).filter((value) => value !== undefined).join("\n");
       const base = tools.get(result.toolCallId) ?? resolved.get(result.toolCallId);
       if (!base) throw new Error("DSH history tool result has no call");
+      const rawInput = toolInputs.get(result.toolCallId) ?? null;
       const item: Extract<ProviderTimelineItem, { type: "tool_call" }> = {
         ...base,
-        // Replay only ever builds `unknown` details; the fallback keeps the
-        // type honest if a future DSH shape ever reaches this path.
-        detail: base.detail.type === "unknown"
-          ? { ...base.detail, output: text }
-          : { type: "unknown", input: null, output: text },
+        detail: dshToolCallDetail(base.name, rawInput, text) ?? { type: "unknown", input: rawInput, output: text },
         ...(result.isError
           ? { status: "failed", error: text }
           : { status: "completed", error: null }),
