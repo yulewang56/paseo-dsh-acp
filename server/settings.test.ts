@@ -11,9 +11,16 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
 
 test("settings defaults preserve discovery and forms reject invalid paths and aliases", () => {
-  assert.deepEqual(defaultSettings(), { agentDirs: [], skillDirs: [], claudeSkills: true, copilotSkills: true, modelAliases: {} });
-  const form = { agentDirs: "~/agents\n/opt/agents\n~/agents", skillDirs: "", modelAliases: "{}", claudeSkills: false, copilotSkills: true };
-  assert.deepEqual(parseSettingsForm(form).agentDirs, ["~/agents", "/opt/agents"]);
+  assert.deepEqual(defaultSettings(), {
+    agentDirs: [], skillDirs: [], claudeSkills: true, copilotSkills: true, projectMcp: true, modelAliases: {},
+  });
+  const form = {
+    agentDirs: "~/agents\n/opt/agents\n~/agents", skillDirs: "", modelAliases: "{}",
+    claudeSkills: false, copilotSkills: true, projectMcp: false,
+  };
+  const parsed = parseSettingsForm(form);
+  assert.deepEqual(parsed.agentDirs, ["~/agents", "/opt/agents"]);
+  assert.equal(parsed.projectMcp, false);
   for (const agentDirs of ["relative/agents", "~someone/agents", "/one\n\n/two", "/bad\0path"]) {
     assert.throws(() => parseSettingsForm({ ...form, agentDirs }));
   }
@@ -46,7 +53,8 @@ test("effective discovery merges environment first, expands and deduplicates wit
 
 test("launch patch passes only the plugin filesystem envelope and retains native profile row", async () => {
   const skills = { claudeSkills: false, copilotSkills: true, customSkillDirs: ["/extra-skills"] };
-  const overlay = await createSkillsOverlay(skills);
+  const mcp = { projectMcp: false };
+  const overlay = await createSkillsOverlay(skills, mcp);
   try {
     const patch = JSON.parse(await readFile(overlay.path, "utf8"));
     assert.deepEqual(patch.find((row: { id?: string }) => row.id === "skill-filesystem"), {
@@ -54,6 +62,8 @@ test("launch patch passes only the plugin filesystem envelope and retains native
     });
     assert.deepEqual(patch.flatMap((row: { insert?: unknown[] }) => row.insert ?? [])
       .find((row: { id: string }) => row.id === "paseo-skill-filesystem").config, skills);
+    assert.deepEqual(patch.flatMap((row: { insert?: unknown[] }) => row.insert ?? [])
+      .find((row: { id: string }) => row.id === "paseo-dsh-overlay").config, mcp);
   } finally { await overlay.close(); }
 });
 

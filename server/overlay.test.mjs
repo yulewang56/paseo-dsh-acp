@@ -160,6 +160,8 @@ function harness(options = {}) {
   const nativeRequests = [];
   const mounted = [];
   const disposed = [];
+  const mcpMounted = [];
+  const mcpDisposed = [];
   const starts = [];
   const modelSelections = [];
   const listeners = new Map();
@@ -223,6 +225,23 @@ function harness(options = {}) {
     resolveAgentModel,
     childAgentOptions,
     DEFAULT_PRESET_ID,
+    ...(options.projectMcp !== undefined ? { projectMcp: options.projectMcp } : {}),
+    ...(options.mcpStartupTimeoutMs !== undefined ? { mcpStartupTimeoutMs: options.mcpStartupTimeoutMs } : {}),
+    ...(options.discoverProjectMcpServers ? { discoverProjectMcpServers: options.discoverProjectMcpServers } : {}),
+    ...(options.mountMcpServer
+      ? { mountMcpServer: options.mountMcpServer }
+      : options.discoverProjectMcpServers
+        ? {
+            async mountMcpServer(target, server) {
+              if (options.failMcp?.includes(server.serverName)) {
+                throw new Error(`${server.serverName} boom`);
+              }
+              const entry = { agentId: target.id, serverName: server.serverName };
+              mcpMounted.push(entry);
+              return async () => { mcpDisposed.push(entry); };
+            },
+          }
+        : {}),
     async mountAgent(target, value) {
       if (value.id === throwMountFor) throw new Error("mount failed");
       const entry = { agentId: target.id, definition: value };
@@ -263,7 +282,7 @@ function harness(options = {}) {
   };
   const send = async (message) => { await source.write(message); };
   return {
-    outputs, nativeRequests, mounted, disposed, starts, modelSelections, listeners, ctx, agent,
+    outputs, nativeRequests, mounted, disposed, mcpMounted, mcpDisposed, starts, modelSelections, listeners, ctx, agent,
     nativeWriter, nextNative, nextOutput, send,
     get tool() { return tool; },
     get model() { return model; },
@@ -299,7 +318,10 @@ test("publishes skills after successful new and resume responses", async () => {
   try {
     await openSession(h);
     const initial = h.outputs.find(isCommands);
-    assert.deepEqual(initial?.params.update.availableCommands, [{ name: "paseo", description: "Paseo operations" }]);
+    assert.deepEqual(initial?.params.update.availableCommands, [
+      { name: "paseo", description: "Paseo operations" },
+      { name: "mcp", description: "List MCP servers and status, or run `/mcp reload` to reload .mcp.json", input: { hint: "[reload]" } },
+    ]);
     assert.ok(h.outputs.indexOf(initial) > h.outputs.findIndex((message) => message.id === 1));
     h.outputs.length = 0;
     await h.send({ jsonrpc: "2.0", id: 2, method: "session/resume", params: { sessionId: "native" } });
@@ -309,7 +331,9 @@ test("publishes skills after successful new and resume responses", async () => {
     h.ctx.skills.snapshot = async () => { throw new Error("unreadable registry"); };
     await h.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "native" } });
     const warning = await h.nextOutput((message) => message.method === "dsh/skills_warning");
-    assert.deepEqual(h.outputs.filter(isCommands).at(-1).params.update.availableCommands, []);
+    assert.deepEqual(h.outputs.filter(isCommands).at(-1).params.update.availableCommands, [
+      { name: "mcp", description: "List MCP servers and status, or run `/mcp reload` to reload .mcp.json", input: { hint: "[reload]" } },
+    ]);
     assert.match(warning.params.message, /unreadable registry/);
   } finally { h.cleanup(); }
 });
@@ -525,5 +549,203 @@ test("serializes concurrent agent selections", async () => {
     const final = await h.nextOutput((message) => message.id === 3 && message.result);
     assert.equal(option(final, "agent").currentValue, refuter.presetId);
     assert.deepEqual(h.mounted.map((entry) => entry.definition.presetId), [reviewer.presetId, refuter.presetId]);
+  } finally { h.cleanup(); }
+});
+
+test("mounts project .mcp.json servers on Paseo sessions, isolates failures, skips ACP collisions, and disposes on close", async () => {
+  const h = harness({
+    discoverProjectMcpServers: async () => ({
+      servers: [
+        { name: "paseo", serverName: "paseo", transport: "stdio", command: "node", args: [], env: {}, cwd: "/project" },
+        { name: "bluebird", serverName: "bluebird", transport: "stdio", command: "agency", args: ["mcp", "bluebird"], env: {}, cwd: "/project" },
+        { name: "broken", serverName: "broken", transport: "streamable-http", url: "https://broken.example/mcp", headers: {} },
+      ],
+      warnings: ["legacy_sse: SSE transport is not supported by DSH"],
+    }),
+    failMcp: ["broken"],
+  });
+  try {
+    await h.send({
+      jsonrpc: "2.0", id: 1, method: "session/new",
+      params: {
+        cwd: "/project",
+        mcpServers: [{ name: "paseo", type: "http", url: "http://127.0.0.1:6767/mcp", headers: [] }],
+        _meta: { _paseo: { persist: true } },
+      },
+    });
+    assert.equal((await h.nextNative()).method, "session/new");
+    await h.nativeWriter.write({ jsonrpc: "2.0", id: 1, result: { sessionId: "native", configOptions: configOptions() } });
+    await h.nextOutput((message) => message.id === 1 && message.result);
+    assert.deepEqual(h.mcpMounted, [{ agentId: "native", serverName: "bluebird" }]);
+    const warning = await h.nextOutput((message) => message.method === "dsh/mcp_warning");
+    assert.match(warning.params.message, /legacy_sse/);
+    assert.match(warning.params.message, /paseo.*already provided by ACP/);
+    assert.match(warning.params.message, /broken.*broken boom/);
+
+    await h.send({ jsonrpc: "2.0", id: 2, method: "session/close", params: { sessionId: "native" } });
+    assert.equal((await h.nextNative()).method, "session/close");
+    await h.nativeWriter.write({ jsonrpc: "2.0", id: 2, result: {} });
+    await h.nextOutput((message) => message.id === 2 && message.result);
+    assert.deepEqual(h.mcpDisposed, [{ agentId: "native", serverName: "bluebird" }]);
+  } finally { h.cleanup(); }
+});
+
+test("skips project .mcp.json when projectMcp is disabled and avoids double-mounting on resume", async () => {
+  let calls = 0;
+  const discover = async () => {
+    calls += 1;
+    return {
+      servers: [{ name: "docs", serverName: "docs", transport: "stdio", command: "node", args: [], env: {}, cwd: "/project" }],
+      warnings: [],
+    };
+  };
+  const disabled = harness({ projectMcp: false, discoverProjectMcpServers: discover });
+  try {
+    await disabled.send({
+      jsonrpc: "2.0", id: 1, method: "session/new",
+      params: { cwd: "/project", mcpServers: [] },
+    });
+    assert.equal((await disabled.nextNative()).method, "session/new");
+    await disabled.nativeWriter.write({ jsonrpc: "2.0", id: 1, result: { sessionId: "native", configOptions: configOptions() } });
+    await disabled.nextOutput((message) => message.id === 1 && message.result);
+    assert.equal(calls, 0);
+    assert.deepEqual(disabled.mcpMounted, []);
+  } finally { disabled.cleanup(); }
+
+  const enabled = harness({ discoverProjectMcpServers: discover });
+  try {
+    await enabled.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/project", mcpServers: [] } });
+    assert.equal((await enabled.nextNative()).method, "session/new");
+    await enabled.nativeWriter.write({ jsonrpc: "2.0", id: 1, result: { sessionId: "native", configOptions: configOptions() } });
+    await enabled.nextOutput((message) => message.id === 1 && message.result);
+    await enabled.send({ jsonrpc: "2.0", id: 2, method: "session/resume", params: { sessionId: "native", mcpServers: [] } });
+    assert.equal((await enabled.nextNative()).method, "session/resume");
+    await enabled.nativeWriter.write({ jsonrpc: "2.0", id: 2, result: { sessionId: "native", configOptions: configOptions() } });
+    await enabled.nextOutput((message) => message.id === 2 && message.result);
+    assert.equal(calls, 1);
+    assert.deepEqual(enabled.mcpMounted, [{ agentId: "native", serverName: "docs" }]);
+  } finally { enabled.cleanup(); }
+});
+
+test("bounds project MCP startup wait and disposes late-settling mounts after session close", async () => {
+  let resolveSlow;
+  let lateDisposed = 0;
+  const h = harness({
+    mcpStartupTimeoutMs: 25,
+    discoverProjectMcpServers: async () => ({
+      servers: [{ name: "slow", serverName: "slow", transport: "stdio", command: "node", args: [], env: {}, cwd: "/project" }],
+      warnings: [],
+    }),
+    mountMcpServer: () => new Promise((resolve) => {
+      resolveSlow = () => resolve(async () => { lateDisposed += 1; });
+    }),
+  });
+  try {
+    await h.send({
+      jsonrpc: "2.0", id: 1, method: "session/new",
+      params: { cwd: "/project", mcpServers: [], _meta: { _paseo: { persist: true } } },
+    });
+    assert.equal((await h.nextNative()).method, "session/new");
+    await h.nativeWriter.write({ jsonrpc: "2.0", id: 1, result: { sessionId: "native", configOptions: configOptions() } });
+    await h.nextOutput((message) => message.id === 1 && message.result);
+    const warning = await h.nextOutput((message) => message.method === "dsh/mcp_warning");
+    assert.match(warning.params.message, /slow.*timed out/);
+
+    await h.send({ jsonrpc: "2.0", id: 2, method: "session/close", params: { sessionId: "native" } });
+    assert.equal((await h.nextNative()).method, "session/close");
+    await h.nativeWriter.write({ jsonrpc: "2.0", id: 2, result: {} });
+    await h.nextOutput((message) => message.id === 2 && message.result);
+
+    resolveSlow();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(lateDisposed, 1);
+  } finally { h.cleanup(); }
+});
+
+test("/mcp lists server statuses and tool counts locally and /mcp reload remounts .mcp.json without calling the LLM", async () => {
+  let phase = 1;
+  const h = harness({
+    discoverProjectMcpServers: async () => phase === 1
+      ? {
+          servers: [
+            { name: "alpha", serverName: "alpha", transport: "stdio", command: "node", args: [], env: {}, cwd: "/project" },
+            { name: "broken", serverName: "broken", transport: "streamable-http", url: "https://broken.example/mcp", headers: {} },
+          ],
+          warnings: ["old_sse: SSE transport is not supported by DSH"],
+        }
+      : {
+          servers: [
+            { name: "alpha", serverName: "alpha", transport: "stdio", command: "node", args: [], env: {}, cwd: "/project" },
+            { name: "beta", serverName: "beta", transport: "streamable-http", url: "https://beta.example/mcp", headers: {} },
+          ],
+          warnings: [],
+        },
+    failMcp: ["broken"],
+  });
+  h.ctx.tools.definitions = () => [
+    { name: "mcp__paseo__list_agents" },
+    { name: "mcp__alpha__ping" },
+    { name: "mcp__alpha__echo" },
+    { name: "mcp__beta__query" },
+  ];
+  const lastReplyText = () => h.outputs
+    .filter((m) => m.method === "session/update" && m.params?.update?.sessionUpdate === "agent_message_chunk")
+    .at(-1)?.params.update.content.text;
+
+  try {
+    await h.send({
+      jsonrpc: "2.0", id: 1, method: "session/new",
+      params: {
+        cwd: "/project",
+        mcpServers: [{ name: "paseo", type: "http", url: "http://127.0.0.1:6767/mcp", headers: [] }],
+      },
+    });
+    assert.equal((await h.nextNative()).method, "session/new");
+    await h.nativeWriter.write({ jsonrpc: "2.0", id: 1, result: { sessionId: "native", configOptions: configOptions() } });
+    await h.nextOutput((message) => message.id === 1 && message.result);
+
+    // 1. /mcp status (handled locally, never forwarded to native ACP)
+    const nativeCountBefore = h.nativeRequests.length;
+    await h.send({
+      jsonrpc: "2.0", id: 2, method: "session/prompt",
+      params: { sessionId: "native", prompt: [{ type: "text", text: "/mcp" }] },
+    });
+    const statusRes = await h.nextOutput((message) => message.id === 2 && message.result);
+    assert.equal(statusRes.result.stopReason, "end_turn");
+    assert.equal(h.nativeRequests.length, nativeCountBefore);
+    const statusText = lastReplyText();
+    assert.match(statusText, /`paseo` \[acp, http\]: \*\*connected\*\*, 1 tool/);
+    assert.match(statusText, /`alpha` \[\.mcp\.json, stdio\]: \*\*connected\*\*, 2 tools/);
+    assert.match(statusText, /`broken` \[\.mcp\.json, streamable-http\]: \*\*failed\*\* — broken boom/);
+    assert.match(statusText, /old_sse: SSE transport is not supported by DSH/);
+
+    // 2. /mcp reload disposes old mount, mounts updated .mcp.json, and dismisses stale warning
+    phase = 2;
+    await h.send({
+      jsonrpc: "2.0", id: 3, method: "session/prompt",
+      params: { sessionId: "native", prompt: [{ type: "text", text: "/mcp reload" }] },
+    });
+    const reloadRes = await h.nextOutput((message) => message.id === 3 && message.result);
+    assert.equal(reloadRes.result.stopReason, "end_turn");
+    assert.equal(h.nativeRequests.length, nativeCountBefore);
+    assert.deepEqual(h.mcpDisposed, [{ agentId: "native", serverName: "alpha" }]);
+    assert.deepEqual(h.mcpMounted.slice(-2), [
+      { agentId: "native", serverName: "alpha" },
+      { agentId: "native", serverName: "beta" },
+    ]);
+    const reloadText = lastReplyText();
+    assert.match(reloadText, /reloaded `\.mcp\.json`/);
+    assert.match(reloadText, /`beta` \[\.mcp\.json, streamable-http\]: \*\*connected\*\*, 1 tool/);
+    const dismissed = h.outputs.filter((m) => m.method === "dsh/mcp_warning").at(-1);
+    assert.equal(dismissed?.params.dismissed, true);
+
+    // 3. Unknown /mcp subcommand shows usage without forwarding
+    await h.send({
+      jsonrpc: "2.0", id: 4, method: "session/prompt",
+      params: { sessionId: "native", prompt: [{ type: "text", text: "/mcp bogus" }] },
+    });
+    await h.nextOutput((message) => message.id === 4 && message.result);
+    assert.equal(h.nativeRequests.length, nativeCountBefore);
+    assert.match(lastReplyText(), /Usage: `\/mcp` or `\/mcp reload`/);
   } finally { h.cleanup(); }
 });

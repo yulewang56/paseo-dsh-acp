@@ -83,7 +83,7 @@ export function DiscoverySettings({ theme, layout }: PluginSurfaceProps) {
       <Text style={muted}>{hint}</Text>
     </View>
   );
-  const source = (key: "claudeSkills" | "copilotSkills", label: string, directories: string, last = false) => (
+  const source = (key: "claudeSkills" | "copilotSkills" | "projectMcp", label: string, directories: string, last = false) => (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 16, padding: inset,
       borderBottomWidth: last ? 0 : 1, borderBottomColor: colors.border }}>
       <View style={{ flex: 1, gap: 4 }}>
@@ -127,6 +127,16 @@ export function DiscoverySettings({ theme, layout }: PluginSurfaceProps) {
           <View style={card}>
             {source("claudeSkills", "Claude", "项目：.claude/skills\n用户：~/.claude/skills")}
             {source("copilotSkills", "GitHub Copilot", "项目：.copilot/skills\n项目：.github/skills\n用户：~/.copilot/skills", true)}
+          </View>
+        </View>
+
+        <View style={{ gap: 12 }}>
+          <View style={{ gap: 5 }}>
+            <Text accessibilityRole="header" style={title}>MCP 来源</Text>
+            <Text style={muted}>自动解析工作区根目录的 .mcp.json，单台服务启动失败不会阻塞会话。</Text>
+          </View>
+          <View style={card}>
+            {source("projectMcp", "项目 .mcp.json", "支持 stdio 与 Streamable HTTP；支持 ${workspaceFolder} 与 ${VAR}；跳过 disabled 与 SSE", true)}
           </View>
         </View>
 

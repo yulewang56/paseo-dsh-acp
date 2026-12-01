@@ -30,5 +30,8 @@ export function effectiveSettings(values: DshSettings, env: Readonly<Record<stri
       claudeSkills: settings.claudeSkills, copilotSkills: settings.copilotSkills,
       customSkillDirs: unique(settings.skillDirs),
     },
+    mcp: {
+      projectMcp: settings.projectMcp,
+    },
   };
 }

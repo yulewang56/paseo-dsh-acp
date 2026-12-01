@@ -20,6 +20,7 @@ export const settingsSchema = z.object({
   skillDirs: paths.default([]),
   claudeSkills: z.boolean().default(true),
   copilotSkills: z.boolean().default(true),
+  projectMcp: z.boolean().default(true),
   modelAliases: aliasesSchema.default({}),
 }).strict();
 export type DshSettings = z.output<typeof settingsSchema>;
@@ -30,7 +31,7 @@ export const dshSettings = defineSettings({
 
 export function parseSettingsForm(form: {
   agentDirs: string; skillDirs: string; modelAliases: string;
-  claudeSkills: boolean; copilotSkills: boolean;
+  claudeSkills: boolean; copilotSkills: boolean; projectMcp?: boolean;
 }): DshSettings {
   const lines = (text: string) => text.trim() === "" ? [] : text.trim().split(/\r?\n/);
   return settingsSchema.parse({

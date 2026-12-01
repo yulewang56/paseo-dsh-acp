@@ -2,7 +2,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
-import { AGENTS_MODULE, AGENT_PRESET_MODULE, OVERLAY_MODULE, SKILL_FILESYSTEM_MODULE } from "./embedded-overlay.ts";
+import {
+  AGENTS_MODULE,
+  AGENT_PRESET_MODULE,
+  MCP_CONFIG_MODULE,
+  OVERLAY_MODULE,
+  SKILL_FILESYSTEM_MODULE,
+} from "./embedded-overlay.ts";
 
 type Message = AcpStreamMessage;
 interface SkillAgent { session: { id: string }; }
@@ -142,9 +148,10 @@ export function withSkillCommands(
   });
 }
 
-export async function createSkillsOverlay(skills?: {
-  claudeSkills: boolean; copilotSkills: boolean; customSkillDirs: string[];
-}): Promise<{ path: string; close(): Promise<void> }> {
+export async function createSkillsOverlay(
+  skills?: { claudeSkills: boolean; copilotSkills: boolean; customSkillDirs: string[] },
+  mcp?: { projectMcp: boolean },
+): Promise<{ path: string; close(): Promise<void> }> {
   const directory = await mkdtemp(join(tmpdir(), "paseo-dsh-overlay-"));
   const path = join(directory, "overlay.json");
   const module = join(directory, "overlay.mjs");
@@ -156,6 +163,7 @@ export async function createSkillsOverlay(skills?: {
       writeFile(module, OVERLAY_MODULE),
       writeFile(join(directory, "agents.mjs"), AGENTS_MODULE),
       writeFile(join(directory, "agent-preset.mjs"), AGENT_PRESET_MODULE),
+      writeFile(join(directory, "mcp-config.mjs"), MCP_CONFIG_MODULE),
       writeFile(join(directory, "skill-filesystem.mjs"), SKILL_FILESYSTEM_MODULE),
     ]);
     // Patch names are assertions, not replacements; mount the overlay separately.
@@ -163,7 +171,7 @@ export async function createSkillsOverlay(skills?: {
       { id: "acp", name: "@deepseek-ai/dsh-acp", disabled: true },
       { id: "skill-filesystem", name: "@deepseek-ai/dsh-skill-filesystem", disabled: true },
       { insert: [{ id: "paseo-skill-filesystem", name: join(directory, "skill-filesystem.mjs"), config: skills ?? {} }] },
-      { insert: [{ id: "paseo-dsh-overlay", name: module }] },
+      { insert: [{ id: "paseo-dsh-overlay", name: module, config: mcp ?? {} }] },
     ]));
     return { path, close: () => rm(directory, { recursive: true, force: true }) };
   } catch (error) {

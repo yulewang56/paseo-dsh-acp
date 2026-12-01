@@ -12,6 +12,7 @@ import {
   findAgentDefinition,
   resolveAgentModel,
 } from "./agents.mjs";
+import { discoverProjectMcpServers, normalizeMcpServerName } from "./mcp-config.mjs";
 
 export const name = "paseo-dsh-overlay";
 export const inject = [
@@ -37,6 +38,7 @@ export async function apply(ctx, config = {}) {
   const loader = await import(pathToFileURL(requireDsh.resolve("@deepseek-ai/cordis-plugin-loader")).href);
   const tools = await import(pathToFileURL(requireDsh.resolve("@deepseek-ai/dsh-tools")).href);
   const llm = await import(pathToFileURL(requireDsh.resolve("@deepseek-ai/dsh-llm")).href);
+  const mcpClient = await import(pathToFileURL(requireDsh.resolve("@deepseek-ai/dsh-mcp-client")).href);
   const yaml = await import(pathToFileURL(requireDsh.resolve("yaml")).href);
   const helper = await import(pathToFileURL(HELPER_PATH).href);
   const entry = [...ctx.loader.entries()].find((item) => item.options.id === "acp");
@@ -57,6 +59,38 @@ export async function apply(ctx, config = {}) {
     childAgentOptions,
     yaml,
     DEFAULT_PRESET_ID,
+    projectMcp: config.projectMcp !== false,
+    discoverProjectMcpServers,
+    normalizeMcpServerName,
+    async mountMcpServer(agent, server) {
+      const mcpConfig = mcpClient.Config(
+        server.transport === "stdio"
+          ? {
+              transport: "stdio",
+              serverName: server.serverName,
+              command: server.command,
+              args: server.args,
+              env: server.env,
+              cwd: server.cwd,
+              failOnStartupError: true,
+            }
+          : {
+              transport: "streamable-http",
+              serverName: server.serverName,
+              url: server.url,
+              headers: server.headers,
+              failOnStartupError: true,
+            },
+      );
+      const fiber = agent.ctx.plugin(mcpClient, mcpConfig);
+      try {
+        await fiber;
+      } catch (error) {
+        await Promise.resolve(fiber.dispose()).catch(() => {});
+        throw error;
+      }
+      return async () => { await fiber.dispose(); };
+    },
     async mountAgent(agent, definition) {
       if (!definition) return async () => {};
       const fiber = agent.ctx.plugin(helper, {
@@ -209,6 +243,18 @@ export function withExtensions(ctx, config, acp, transport, deps) {
   let output = Promise.resolve();
   let closed = false;
   let timer;
+  let mcpReplySeq = 0;
+
+  const MCP_COMMAND = {
+    name: "mcp",
+    description: "List MCP servers and status, or run `/mcp reload` to reload .mcp.json",
+    input: { hint: "[reload]" },
+  };
+
+  const withBuiltinCommands = (skillCommands) => {
+    const filtered = skillCommands.filter((command) => command.name !== MCP_COMMAND.name);
+    return [...filtered, MCP_COMMAND];
+  };
 
   const send = (message) => {
     const operation = output.then(() => writer.write(message));
@@ -225,9 +271,11 @@ export function withExtensions(ctx, config, acp, transport, deps) {
       if (!agent) return;
       const cwd = await ctx.workingDirectory.ensure(agent);
       const snapshot = await ctx.skills.snapshot({ cwd, scope: agent, signal: lifetime.signal });
-      const commands = snapshot.skills
-        .filter((skill) => skill.invocation.userInvocable)
-        .map(({ name, description }) => ({ name, description }));
+      const commands = withBuiltinCommands(
+        snapshot.skills
+          .filter((skill) => skill.invocation.userInvocable)
+          .map(({ name, description }) => ({ name, description })),
+      );
       await send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -248,12 +296,22 @@ export function withExtensions(ctx, config, acp, transport, deps) {
         method: "session/update",
         params: {
           sessionId,
-          update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+          update: { sessionUpdate: "available_commands_update", availableCommands: [MCP_COMMAND] },
         },
       });
       await publishWarning(sessionId, "skills", `DSH skill discovery failed: ${String(error)}`);
     }
   };
+
+  const warningMethodFor = (kind) =>
+    kind === "skills" ? "dsh/skills_warning" : kind === "mcp" ? "dsh/mcp_warning" : "dsh/agents_warning";
+
+  const warningDismissedMessageFor = (kind) =>
+    kind === "skills"
+      ? "DSH skill discovery completed."
+      : kind === "mcp"
+        ? "Project MCP (.mcp.json) servers loaded."
+        : "DSH agent discovery completed.";
 
   const publishWarning = async (sessionId, kind, message) => {
     if (closed) return;
@@ -264,10 +322,8 @@ export function withExtensions(ctx, config, acp, transport, deps) {
       warningState.set(sessionId, current);
       await send({
         jsonrpc: "2.0",
-        method: kind === "skills" ? "dsh/skills_warning" : "dsh/agents_warning",
-        params: kind === "skills"
-          ? { sessionId, message: "DSH skill discovery completed.", dismissed: true }
-          : { sessionId, message: "DSH agent discovery completed.", dismissed: true },
+        method: warningMethodFor(kind),
+        params: { sessionId, message: warningDismissedMessageFor(kind), dismissed: true },
       });
       return;
     }
@@ -276,7 +332,7 @@ export function withExtensions(ctx, config, acp, transport, deps) {
     warningState.set(sessionId, current);
     await send({
       jsonrpc: "2.0",
-      method: kind === "skills" ? "dsh/skills_warning" : "dsh/agents_warning",
+      method: warningMethodFor(kind),
       params: { sessionId, message },
     });
   };
@@ -345,7 +401,230 @@ export function withExtensions(ctx, config, acp, transport, deps) {
     }
   };
 
-  const attachAgent = async (sessionId, cwd, result, existing, requested, resume) => {
+  const mcpStartupTimeoutMs = typeof deps.mcpStartupTimeoutMs === "number" && deps.mcpStartupTimeoutMs > 0
+    ? deps.mcpStartupTimeoutMs
+    : 15_000;
+
+  const disposeMcpMounts = async (state) => {
+    const mounts = state.mcpMounts ?? [];
+    state.mcpMounts = [];
+    if (mounts.length === 0) return;
+    await Promise.allSettled(mounts.map((dispose) => Promise.resolve().then(() => dispose())));
+  };
+
+  const mountProjectMcp = async (sessionId, cwd, state, agent, acpMcpServers) => {
+    if (state.mcpMounted) return;
+    if (Array.isArray(acpMcpServers)) state.acpMcpServers = acpMcpServers;
+    state.mcpEntries = [];
+    state.mcpParseWarnings = [];
+    if (deps.projectMcp === false) {
+      state.mcpMounted = true;
+      await publishWarning(sessionId, "mcp", undefined);
+      return;
+    }
+    if (!deps.discoverProjectMcpServers || !deps.mountMcpServer || !agent) return;
+    state.mcpMounted = true;
+    const discovered = await deps.discoverProjectMcpServers({ cwd, env: process.env });
+    state.mcpParseWarnings = [...discovered.warnings];
+    const warnings = [...discovered.warnings];
+    const reserved = new Set((state.acpMcpServers ?? []).map((entry) => entry.serverName));
+    const candidates = [];
+    for (const server of discovered.servers) {
+      if (reserved.has(server.serverName)) {
+        const reason = `skipped because "${server.serverName}" is already provided by ACP`;
+        warnings.push(`${server.name}: ${reason}`);
+        state.mcpEntries.push({
+          name: server.name,
+          serverName: server.serverName,
+          transport: server.transport,
+          status: "skipped",
+          detail: reason,
+        });
+        continue;
+      }
+      const entry = {
+        name: server.name,
+        serverName: server.serverName,
+        transport: server.transport,
+        status: "connecting",
+        detail: undefined,
+      };
+      state.mcpEntries.push(entry);
+      candidates.push({ server, entry });
+    }
+    if (candidates.length > 0) {
+      const mountGeneration = (state.mcpGeneration ?? 0) + 1;
+      state.mcpGeneration = mountGeneration;
+      await Promise.allSettled(candidates.map(async ({ server, entry }) => {
+        const mountPromise = Promise.resolve().then(() => deps.mountMcpServer(agent, server));
+        let timerId;
+        const timeoutPromise = new Promise((resolve) => {
+          timerId = setTimeout(() => resolve({ timedOut: true }), mcpStartupTimeoutMs);
+          timerId.unref?.();
+        });
+        const outcome = await Promise.race([
+          mountPromise.then(
+            (dispose) => ({ dispose }),
+            (error) => ({ error }),
+          ),
+          timeoutPromise,
+        ]);
+        if (timerId !== undefined) clearTimeout(timerId);
+        const stale = () => closed || state.closed || state.mcpGeneration !== mountGeneration;
+        if (outcome.timedOut) {
+          const seconds = Math.round(mcpStartupTimeoutMs / 1000);
+          entry.status = "connecting";
+          entry.detail = `startup timed out after ${seconds}s (continuing in background)`;
+          warnings.push(`${server.name}: ${entry.detail}`);
+          void mountPromise.then(
+            (dispose) => {
+              if (stale()) {
+                void Promise.resolve(dispose()).catch(() => {});
+              } else {
+                entry.status = "connected";
+                entry.detail = undefined;
+                state.mcpMounts.push(dispose);
+              }
+            },
+            (error) => {
+              const reason = error instanceof Error ? error.message : String(error);
+              if (!stale()) {
+                entry.status = "failed";
+                entry.detail = reason;
+              }
+              ctx.logger.warn(`Project MCP "${server.name}" failed after startup timeout: ${reason}`);
+            },
+          );
+          return;
+        }
+        if (outcome.error !== undefined) {
+          const reason = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          entry.status = "failed";
+          entry.detail = reason;
+          ctx.logger.warn(`Project MCP "${server.name}" failed to start: ${reason}`);
+          warnings.push(`${server.name}: ${reason}`);
+          return;
+        }
+        if (stale()) {
+          await Promise.resolve(outcome.dispose()).catch(() => {});
+        } else {
+          entry.status = "connected";
+          entry.detail = undefined;
+          state.mcpMounts.push(outcome.dispose);
+        }
+      }));
+    }
+    if (warnings.length > 0) {
+      const summary = warnings.length > 5
+        ? `${warnings.slice(0, 5).join("; ")} (+${warnings.length - 5} more)`
+        : warnings.join("; ");
+      await publishWarning(sessionId, "mcp", summary);
+    } else {
+      await publishWarning(sessionId, "mcp", undefined);
+    }
+  };
+
+  const countMcpTools = (agent, serverName) => {
+    const tools = agent?.ctx?.tools ?? ctx.tools;
+    if (!tools || typeof tools.definitions !== "function") return undefined;
+    try {
+      const defs = tools.definitions(agent);
+      if (!Array.isArray(defs)) return undefined;
+      const prefix = `mcp__${serverName}__`;
+      return defs.filter((def) => typeof def?.name === "string" && def.name.startsWith(prefix)).length;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const formatMcpStatus = (state, agent, reloaded = false) => {
+    const lines = [reloaded ? "### MCP Servers (reloaded `.mcp.json`)" : "### MCP Servers"];
+    const acpServers = state.acpMcpServers ?? [];
+    const projectEntries = state.mcpEntries ?? [];
+    const parseWarnings = state.mcpParseWarnings ?? [];
+
+    const formatRow = (label, serverName, transport, source, status, detail) => {
+      const count = status === "connected" ? countMcpTools(agent, serverName) : undefined;
+      const toolSuffix = count !== undefined ? `, ${count} tool${count === 1 ? "" : "s"}` : "";
+      const alias = label !== serverName ? ` (\`${serverName}\`)` : "";
+      const detailSuffix = detail ? ` — ${detail}` : "";
+      return `- \`${label}\`${alias} [${source}, ${transport}]: **${status}**${toolSuffix}${detailSuffix}`;
+    };
+
+    if (acpServers.length === 0 && projectEntries.length === 0) {
+      lines.push(
+        deps.projectMcp === false
+          ? "- No MCP servers active (`projectMcp` is disabled in DeepSeek Harness plugin settings)."
+          : `- No MCP servers configured for \`${state.cwd}\` (no \`.mcp.json\` entries or ACP servers).`,
+      );
+    } else {
+      for (const server of acpServers) {
+        lines.push(formatRow(server.name, server.serverName, server.transport, "acp", "connected"));
+      }
+      for (const entry of projectEntries) {
+        lines.push(formatRow(entry.name, entry.serverName, entry.transport, ".mcp.json", entry.status, entry.detail));
+      }
+    }
+    if (parseWarnings.length > 0) {
+      lines.push("", "**Warnings:**");
+      for (const warning of parseWarnings) lines.push(`- ${warning}`);
+    }
+    lines.push("", "_Tip: run `/mcp reload` to re-read `.mcp.json` and reconnect project MCP servers._");
+    return lines.join("\n");
+  };
+
+  const replyEphemeral = async (id, sessionId, text) => {
+    await send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: `paseo-mcp-${++mcpReplySeq}`,
+          content: { type: "text", text },
+        },
+      },
+    });
+    await send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+  };
+
+  const handleMcpCommand = async (id, sessionId, rawArg) => {
+    const state = sessions.get(sessionId);
+    if (!state) {
+      await fail(id, `Unknown session: ${sessionId}`);
+      return;
+    }
+    const operation = state.queue.then(async () => {
+      const arg = rawArg.trim().toLowerCase();
+      const agent = ctx.agents.get(sessionId);
+      if (arg === "" || arg === "status" || arg === "list") {
+        await replyEphemeral(id, sessionId, formatMcpStatus(state, agent, false));
+        return;
+      }
+      if (arg === "reload") {
+        if (deps.projectMcp === false) {
+          await replyEphemeral(
+            id,
+            sessionId,
+            "Project `.mcp.json` discovery is disabled in DeepSeek Harness plugin settings (`projectMcp: false`). Enable it and reload the agent to use `.mcp.json`.",
+          );
+          return;
+        }
+        state.mcpGeneration = (state.mcpGeneration ?? 0) + 1;
+        await disposeMcpMounts(state);
+        state.mcpMounted = false;
+        await mountProjectMcp(sessionId, state.cwd, state, agent, state.acpMcpServers);
+        await replyEphemeral(id, sessionId, formatMcpStatus(state, agent, true));
+        return;
+      }
+      await replyEphemeral(id, sessionId, `Unknown \`/mcp\` subcommand \`${rawArg.trim()}\`.\n\nUsage: \`/mcp\` or \`/mcp reload\`.`);
+    });
+    state.queue = operation.catch(() => {});
+    await operation;
+  };
+
+  const attachAgent = async (sessionId, cwd, result, existing, requested, resume, options = {}) => {
     const entry = await ensureAgents(cwd);
     const state = existing ?? {
       cwd,
@@ -359,6 +638,13 @@ export function withExtensions(ctx, config, acp, transport, deps) {
       baseSelection: undefined,
       modelOverridden: false,
       pendingInitialAgent: false,
+      mcpMounted: false,
+      mcpMounts: [],
+      mcpEntries: [],
+      mcpParseWarnings: [],
+      acpMcpServers: [],
+      mcpGeneration: 0,
+      closed: false,
       queue: Promise.resolve(),
     };
     state.cwd = cwd;
@@ -366,6 +652,7 @@ export function withExtensions(ctx, config, acp, transport, deps) {
     state.digest = entry.digest;
     state.configOptions = Array.isArray(result?.configOptions) ? result.configOptions : state.configOptions;
     state.queue ??= Promise.resolve();
+    state.mcpMounts ??= [];
     const currentSelection = modelSelectionFromOptions(state.configOptions);
     state.baseSelection = currentSelection;
     const value = typeof requested === "string" && requested !== "" ? requested : DEFAULT_PRESET_ID;
@@ -406,6 +693,7 @@ export function withExtensions(ctx, config, acp, transport, deps) {
     } else {
       await publishWarning(sessionId, "agents", undefined);
     }
+    await mountProjectMcp(sessionId, cwd, state, agent, options.acpMcpServers);
     return state;
   };
 
@@ -702,13 +990,43 @@ export function withExtensions(ctx, config, acp, transport, deps) {
     closed = true;
     lifetime.abort();
     clearTimeout(timer);
-    for (const state of sessions.values()) if (state.rootMount) void state.rootMount();
+    for (const state of sessions.values()) {
+      state.closed = true;
+      if (state.rootMount) void state.rootMount();
+      void disposeMcpMounts(state);
+    }
     pending.clear();
     sessions.clear();
     caches.clear();
     catalogDigests.clear();
     warningState.clear();
   });
+
+  const acpMcpServersFrom = (params) => {
+    if (!Array.isArray(params?.mcpServers)) return [];
+    const normalize = deps.normalizeMcpServerName ?? normalizeMcpServerName;
+    const servers = [];
+    for (const entry of params.mcpServers) {
+      if (!isRecord(entry) || typeof entry.name !== "string") continue;
+      try {
+        servers.push({
+          name: entry.name,
+          serverName: normalize(entry.name),
+          transport: typeof entry.type === "string" ? entry.type : "stdio",
+        });
+      } catch {}
+    }
+    return servers;
+  };
+
+  const promptTextFrom = (params) => {
+    if (!Array.isArray(params?.prompt)) return "";
+    return params.prompt
+      .filter((block) => isRecord(block) && block.type === "text" && typeof block.text === "string")
+      .map((block) => block.text)
+      .join("\n")
+      .trim();
+  };
 
   const readable = transport.readable.pipeThrough(new TransformStream({
     async transform(message, controller) {
@@ -723,12 +1041,14 @@ export function withExtensions(ctx, config, acp, transport, deps) {
             method: message.method,
             cwd: params.cwd,
             agent: requestedAgentFrom(params),
+            acpMcpServers: acpMcpServersFrom(params),
           });
         } else if (message.method === "session/resume" || message.method === "session/close") {
           pending.set(message.id, {
             method: message.method,
             sessionId: params.sessionId,
             agent: requestedAgentFrom(params),
+            acpMcpServers: acpMcpServersFrom(params),
           });
         } else if (message.method === "session/set_config_option") {
           if (params.configId === "agent") {
@@ -745,6 +1065,12 @@ export function withExtensions(ctx, config, acp, transport, deps) {
             configId: params.configId,
           });
         } else if (message.method === "session/prompt") {
+          const text = promptTextFrom(params);
+          const mcpMatch = /^\/mcp(?:\s+(.*))?$/is.exec(text);
+          if (mcpMatch && typeof params.sessionId === "string" && sessions.has(params.sessionId)) {
+            await handleMcpCommand(message.id, params.sessionId, mcpMatch[1] ?? "");
+            return;
+          }
           await refreshSession(params.sessionId);
         }
       }
@@ -764,7 +1090,9 @@ export function withExtensions(ctx, config, acp, transport, deps) {
               const sessionId = message.result.sessionId;
               if (typeof sessionId === "string") {
                 const cwd = typeof request.cwd === "string" ? request.cwd : process.cwd();
-                await attachAgent(sessionId, cwd, message.result, undefined, request.agent, false);
+                await attachAgent(sessionId, cwd, message.result, undefined, request.agent, false, {
+                  acpMcpServers: request.acpMcpServers,
+                });
                 openedSessionId = sessionId;
               }
             } else if (request.method === "session/resume" && isRecord(message.result)) {
@@ -775,7 +1103,9 @@ export function withExtensions(ctx, config, acp, transport, deps) {
                 const agent = ctx.agents.get(sessionId);
                 const cwd = agent ? await ctx.workingDirectory.ensure(agent) : process.cwd();
                 const existing = sessions.get(sessionId);
-                await attachAgent(sessionId, cwd, message.result, existing, request.agent, true);
+                await attachAgent(sessionId, cwd, message.result, existing, request.agent, true, {
+                  acpMcpServers: request.acpMcpServers,
+                });
                 openedSessionId = sessionId;
               }
             } else if (request.method === "session/set_config_option" && isRecord(message.result)) {
@@ -793,7 +1123,11 @@ export function withExtensions(ctx, config, acp, transport, deps) {
               }
             } else if (request.method === "session/close" && request.sessionId) {
               const state = sessions.get(request.sessionId);
-              if (state?.rootMount) await state.rootMount();
+              if (state) {
+                state.closed = true;
+                if (state.rootMount) await state.rootMount();
+                await disposeMcpMounts(state);
+              }
               sessions.delete(request.sessionId);
               catalogDigests.delete(request.sessionId);
               warningState.delete(request.sessionId);

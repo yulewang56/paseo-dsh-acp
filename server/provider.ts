@@ -26,6 +26,7 @@ import {
 interface OpenContext {
   env: Readonly<Record<string, string>>;
   skills: ReturnType<typeof effectiveSettings>["skills"];
+  mcp: ReturnType<typeof effectiveSettings>["mcp"];
   replay: boolean;
   approval: ApprovalState;
 }
@@ -138,7 +139,7 @@ function parseMessage(line: string): AcpStreamMessage {
 
 async function connectDsh(launch: ProviderLaunch, context?: OpenContext): Promise<AcpStream> {
   const env = { ...launch.env, ...context?.env };
-  const overlay = await createSkillsOverlay(context?.skills);
+  const overlay = await createSkillsOverlay(context?.skills, context?.mcp);
   const child = spawnProcess(launch.command, [...launch.args, "--patch", overlay.path], { env, stdio: "pipe" });
   const write = async (message: AcpStreamMessage) => {
     await new Promise<void>((resolve, reject) => {
@@ -224,7 +225,13 @@ export function createDshProvider(readSettings: ReadSettings = readDefaultSettin
           const current = context.getStore();
           if (current) return connectDsh(launch, current);
           const effective = effectiveSettings(await readSettings(), launch.env);
-          return connectDsh(launch, { ...effective, replay: false, approval: { pending: false, bySession: new Map() } });
+          // Capability/catalog/listing probes never run tools; skip project .mcp.json.
+          return connectDsh(launch, {
+            ...effective,
+            mcp: { projectMcp: false },
+            replay: false,
+            approval: { pending: false, bySession: new Map() },
+          });
         },
         acpOptions: { waitForInitialCommands: true, startupTimeoutMs: 30_000 },
         transformers: [{
@@ -246,13 +253,19 @@ export function createDshProvider(readSettings: ReadSettings = readDefaultSettin
                 message: params.message,
               } };
             }
-            if (notification.method === "dsh/skills_warning" || notification.method === "dsh/agents_warning") {
+            if (notification.method === "dsh/skills_warning" ||
+                notification.method === "dsh/agents_warning" ||
+                notification.method === "dsh/mcp_warning") {
               const params = z.object({ message: z.string(), dismissed: z.boolean().optional() }).parse(notification.params);
-              const agents = notification.method === "dsh/agents_warning";
+              const meta = notification.method === "dsh/agents_warning"
+                ? { id: "dsh-agents-discovery", title: "Agent definitions" }
+                : notification.method === "dsh/mcp_warning"
+                  ? { id: "dsh-mcp-discovery", title: "Project MCP (.mcp.json)" }
+                  : { id: "dsh-skills-discovery", title: "Skills discovery" };
               return { type: "notice", notice: {
-                id: agents ? "dsh-agents-discovery" : "dsh-skills-discovery",
+                id: meta.id,
                 severity: "warning",
-                title: agents ? "Agent definitions" : "Skills discovery",
+                title: meta.title,
                 description: params.message,
                 dismissed: params.dismissed,
               } };
