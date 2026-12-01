@@ -313,3 +313,24 @@ Use search and read.
     await f.close();
   }
 });
+
+test("accepts long agent descriptions and bounds picker/catalog display text", () => {
+  const longDescription = "Detailed trigger guidance. ".repeat(100).trim();
+  assert.ok(longDescription.length > 2_000);
+  const definition = parse(`---
+name: automate
+description: >
+  ${longDescription}
+---
+Run the workflow.
+`, "copilot");
+  assert.equal(definition.description, longDescription);
+  assert.equal(definition.availableForRoot, true);
+  const choice = agentControlChoices([definition])[1];
+  assert.equal(choice.description.length, 300);
+  assert.ok(choice.description.endsWith("..."));
+  const catalogLine = agentCatalogText([definition]).split("\n").find((line) => line.startsWith("- automate: "));
+  assert.ok(catalogLine);
+  assert.equal(catalogLine.slice("- automate: ".length).length, 300);
+});
+

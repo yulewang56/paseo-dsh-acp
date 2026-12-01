@@ -16,7 +16,6 @@ export const DEFAULT_PRESET_ID = "dsh-default";
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_FRONTMATTER_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 64 * 1024;
-const MAX_DESCRIPTION = 2_000;
 const MAX_AGENTS = 200;
 const MAX_ALIASES = 32;
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -434,7 +433,6 @@ export function parseAgentDocument(text, options) {
   if (id.length > 64) throw new Error("agent name is too long");
   const name = rawName ?? id;
   const description = stringField(data.description, "description");
-  if (description.length > MAX_DESCRIPTION) throw new Error(`description exceeds ${MAX_DESCRIPTION} characters`);
   const prompt = body.trim();
   if (!prompt) throw new Error("agent body must not be empty");
   if (Buffer.byteLength(prompt, "utf8") > MAX_BODY_BYTES) throw new Error(`agent body exceeds ${MAX_BODY_BYTES} bytes`);
@@ -683,7 +681,7 @@ export function agentControlChoices(definitions) {
     ...definitions.filter((definition) => definition.userInvocable).map((definition) => ({
       value: definition.presetId,
       label: definition.name,
-      description: `${definition.description}${unavailableSuffix(definition)}`,
+      description: `${boundedMessage(definition.description, 300)}${unavailableSuffix(definition)}`,
     })),
   ];
 }
@@ -717,10 +715,7 @@ export function agentConfigOption(definitions, current) {
 export function agentCatalogText(definitions) {
   const visible = definitions.filter((definition) => definition.modelInvocable && definition.availableForChild);
   if (visible.length === 0) return "";
-  const lines = visible.map((definition) => {
-    const description = definition.description.length > 300 ? `${definition.description.slice(0, 297)}...` : definition.description;
-    return `- ${definition.id}: ${description}`;
-  });
+  const lines = visible.map((definition) => `- ${definition.id}: ${boundedMessage(definition.description, 300)}`);
   return [
     "<available_agents>",
     "The following named agent definitions are available for delegation. Use the `delegate_to_agent` tool with the exact agent id to run a self-contained task in a fresh child session. Agent definitions do not change this session's model, reasoning effort, permissions, or sandbox.",
